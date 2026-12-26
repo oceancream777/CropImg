@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4×6 photo cropper</title>
+<style>
+  :root { color-scheme: light; --mat:#e4e7ea; --paper:#fff; --ink:#1b2430; --soft:#566170; --blue:#1f45c4; }
+  body { margin:0; background:var(--mat); color:var(--ink); font:16px/1.5 system-ui, sans-serif; }
+  main { max-width:22rem; margin:0 auto; padding:2rem 1rem; }
+  h1 { font-size:1.5rem; line-height:1.2; margin:0 0 .25rem; }
+  p { margin:0 0 1rem; color:var(--soft); }
+  [hidden] { display:none !important; }
+ 
+  .print { display:block; box-sizing:border-box; width:100%; background:var(--paper); padding:.6rem;
+           box-shadow:0 2px 10px rgb(27 36 48 / .18); margin-bottom:1rem; cursor:pointer; }
+  .frame { aspect-ratio:2/3; display:grid; place-items:center; outline:2px dashed #aab2bc; outline-offset:-2px; }
+  .frame img { width:100%; height:100%; display:block; }
+  .frame.full { outline:0; }
+  .print:focus-within { outline:3px solid var(--blue); outline-offset:3px; }
+  #file { position:absolute; opacity:0; width:1px; height:1px; }
+  #status { min-height:1.5em; }
+  #tools { border:0; padding:0; margin:0 0 1rem; display:grid; gap:.6rem; }
+  #tools label { display:block; }
+  select, button, input[type=range] { font:inherit; width:100%; box-sizing:border-box; }
+  select, button { padding:.5rem; }
+  #download { display:block; text-align:center; background:var(--blue); color:#fff; padding:.75rem;
+              border-radius:6px; text-decoration:none; font-weight:600; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Crop a photo to 4×6</h1>
+  <p>Portrait JPEG under 2 MB. Your photo stays on this device.</p>
+  <label class="print">
+    <input id="file" type="file" accept="image/*,.heic,.heif">
+    <span class="frame" id="frame">
+      <span id="hint">Choose a photo</span>
+      <img id="preview" alt="Cropped photo preview" hidden>
+    </span>
+  </label>
+  <p id="status" role="status"></p>
+  <fieldset id="tools" hidden>
+    <label>Framing
+      <select id="mode">
+        <option value="auto">Auto (cuts at most 30%)</option>
+        <option value="crop">Fill the frame (crop)</option>
+        <option value="fit">Keep the whole photo</option>
+      </select>
+    </label>
+    <label id="posRow"><span id="posLabel">Move crop</span>
+      <input id="pos" type="range" min="0" max="100" value="50">
+    </label>
+    <button type="button" id="rotate">Rotate 90°</button>
+  </fieldset>
+  <p id="webview" hidden>This in-app browser may block downloads. If nothing saves, open this page in Chrome or Brave.</p>
+  <a id="download" href="#" hidden>Download photo</a>
+</main>
+<script>
+const LIMIT = 2_000_000;   // bytes; safely under 2 MB
+const MAX_K = 1200;        // output is 2k × 3k, so at most 2400 × 3600
+const MAX_SIDE = 4096;     // decoded photos are shrunk to this to save memory
+const MAX_CUT = 0.30;      // Auto mode never cuts away more than this share
+const HEIC_LIB = 'vendor/heic-to.js';   // shipped with the page, so it works offline
+const $ = id => document.getElementById(id);
+
+class Friendly extends Error {}
+let source = null;         // upright ImageBitmap of the current photo
+let fileName = 'photo';
+let busy = false;
+
+function context(canvas) {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Friendly('Your browser ran out of image memory. Reload the page and try again.');
+  return ctx;
+}
+// Safari keeps the memory of a dropped canvas unless it is sized to zero
+const release = canvas => { canvas.width = canvas.height = 0; };
+
+let heicLoading;
+function loadHeic() {
+  return heicLoading ??= new Promise((done, fail) => {
+    const script = document.createElement('script');
+    script.src = HEIC_LIB;
+    script.onload = () => done(window.HeicTo);
+    script.onerror = () => {
+      heicLoading = null;
+      script.remove();
+      fail(new Friendly('HEIC support is missing. Keep the vendor folder next to this page.'));
+    };
+    document.head.append(script);
+  });
+}
+
+async function looksHeic(file) {
+  const head = await file.slice(4, 12).text();
+  return /^ftyp(hei|hev|mif1|msf1)/.test(head);
+}
+
+// Both paths apply the photo's rotation (and HEIC mirroring)
+async function decode(file) {
+  if (file.type === 'image/svg+xml' || /\.svgz?$/i.test(file.name))
+    throw new Friendly('SVG drawings aren\'t supported. Choose a JPEG, PNG or HEIC photo.');
+  const upright = { imageOrientation: 'from-image' };
+  try {
+    return await createImageBitmap(file, upright);
+  } catch (err) {
+    if (!await looksHeic(file)) throw err;
+    const heicTo = await loadHeic();
+    return heicTo({ blob: file, type: 'bitmap', options: upright });
+  }
+}
+
+async function limitSize(bmp) {
+  const s = MAX_SIDE / Math.max(bmp.width, bmp.height);
+  if (s >= 1) return bmp;
+  try {
+    return await createImageBitmap(bmp, {
+      resizeWidth: Math.max(1, Math.round(bmp.width * s)),
+      resizeHeight: Math.max(1, Math.round(bmp.height * s)),
+      resizeQuality: 'high' });
+  } finally {
+    bmp.close();
+  }
+}
+
+async function rotate(bmp) {
+  const canvas = document.createElement('canvas');
+  try {
+    canvas.width = bmp.height;
+    canvas.height = bmp.width;
+    const ctx = context(canvas);
+    ctx.translate(canvas.width, 0);
+    ctx.rotate(Math.PI / 2);
+    ctx.drawImage(bmp, 0, 0);
+    return await createImageBitmap(canvas);
+  } finally {
+    release(canvas);
+  }
+}
+
+// Which part of the photo to keep, and how big the 2:3 frame around it is (source pixels)
+function plan(W, H, mode, pos) {
+  const wide = W / H > 2 / 3;
+  let w = wide ? H * 2 / 3 : W, h = wide ? H : W * 1.5;   // plain centre crop
+  let frameW = w;
+  const cut = 1 - (w * h) / (W * H);
+  const expand = mode === 'fit' || (mode === 'auto' && cut > MAX_CUT + 1e-9);
+  if (expand) {
+    const keep = mode === 'fit' ? 1 : 1 - MAX_CUT;
+    w = wide ? W * keep : W;
+    h = wide ? H : H * keep;
+    frameW = wide ? w : h * 2 / 3;
+  }
+  return { x: (W - w) * pos, y: (H - h) * pos, w, h, frameW, expand, wide };
+}
+
+// Soft, darkened copy of the photo behind it, as horizontal videos get in portrait feeds
+function drawBackdrop(ctx, bmp, width, height) {
+  const small = document.createElement('canvas');
+  const soft = document.createElement('canvas');
+  try {
+    small.width = 48; small.height = 72;
+    soft.width = 240; soft.height = 360;
+    const w = Math.min(bmp.width, bmp.height * 2 / 3), h = Math.min(bmp.height, bmp.width * 1.5);
+    const a = context(small);
+    a.imageSmoothingQuality = 'high';
+    a.drawImage(bmp, (bmp.width - w) / 2, (bmp.height - h) / 2, w, h, 0, 0, 48, 72);
+    const b = context(soft);
+    b.imageSmoothingQuality = 'high';
+    b.filter = 'blur(8px)';   // ignored where unsupported; upscaling still softens
+    b.drawImage(small, -16, -24, 272, 408);
+    ctx.drawImage(soft, 0, 0, width, height);
+    ctx.fillStyle = 'rgb(0 0 0 / .25)';
+    ctx.fillRect(0, 0, width, height);
+  } finally {
+    release(small);
+    release(soft);
+  }
+}
+
+async function cropAndCompress(bmp, p) {
+  let k = Math.min(Math.floor(p.frameW / 2), MAX_K);
+  if (k < 1) throw new Friendly('This image is too small to crop. Choose a larger photo.');
+  const canvas = document.createElement('canvas');
+  try {
+    for (; k >= 1; k = Math.floor(k * 0.85)) {
+      canvas.width = 2 * k;
+      canvas.height = 3 * k;
+      const ctx = context(canvas);
+      ctx.fillStyle = '#fff';   // JPEG has no transparency
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.imageSmoothingQuality = 'high';
+      if (p.expand) drawBackdrop(ctx, bmp, canvas.width, canvas.height);
+      const s = canvas.width / p.frameW, dw = p.w * s, dh = p.h * s;
+      const dx = (canvas.width - dw) / 2, dy = (canvas.height - dh) / 2;
+      if (p.expand) { ctx.fillStyle = '#fff'; ctx.fillRect(dx, dy, dw, dh); }
+      ctx.drawImage(bmp, p.x, p.y, p.w, p.h, dx, dy, dw, dh);
+      for (const q of [0.92, 0.85, 0.78, 0.7]) {   // shrink rather than go below 0.7
+        const blob = await new Promise(done => canvas.toBlob(done, 'image/jpeg', q));
+        if (blob && blob.size <= LIMIT) return { blob, width: canvas.width, height: canvas.height };
+      }
+    }
+    throw new Friendly('Couldn\'t compress this photo under 2 MB.');
+  } finally {
+    release(canvas);
+  }
+}
+
+function show(url) {
+  $('preview').hidden = $('download').hidden = !url;
+  $('hint').hidden = !!url;
+  $('frame').classList.toggle('full', !!url);
+  URL.revokeObjectURL($('preview').src);
+  if (url) $('preview').src = $('download').href = url;
+  else { $('preview').removeAttribute('src'); $('download').href = '#'; }
+}
+
+async function render() {
+  const p = plan(source.width, source.height, $('mode').value, $('pos').value / 100);
+  const out = await cropAndCompress(source, p);
+  show(URL.createObjectURL(out.blob));
+  $('download').download = fileName + '-4x6.jpg';
+  const spare = p.wide ? source.width - p.w : source.height - p.h;
+  $('posRow').hidden = spare < 1;
+  $('posLabel').textContent = p.wide ? 'Move crop left or right' : 'Move crop up or down';
+  const cut = Math.round(100 * (1 - (p.w * p.h) / (source.width * source.height)));
+  $('status').textContent = `${out.width} × ${out.height}, ${Math.ceil(out.blob.size / 1000)} KB, ` +
+    `${cut}% cut${p.expand ? ', blurred fill added' : ''}`;
+}
+
+// One heavy job at a time: controls stay locked until it finishes
+async function job(work) {
+  if (busy) return;
+  busy = true;
+  const focused = document.activeElement;
+  $('file').disabled = $('tools').disabled = true;
+  show(null);
+  $('status').textContent = 'Working…';
+  try {
+    await work();
+  } catch (err) {
+    console.warn(err);
+    $('status').textContent = err instanceof Friendly ? err.message
+      : "Couldn't open that file. Choose a JPEG, PNG or HEIC photo.";
+  } finally {
+    busy = false;
+    $('file').disabled = $('tools').disabled = false;
+    $('tools').hidden = !source;
+    focused?.focus();   // disabling a control drops keyboard focus
+  }
+}
+
+$('file').addEventListener('change', e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  e.target.value = '';   // lets the same photo be picked again
+  job(async () => {
+    source?.close();
+    source = null;
+    $('tools').hidden = true;
+    $('mode').value = 'auto';
+    $('pos').value = 50;
+    source = await limitSize(await decode(file));
+    fileName = file.name.replace(/(?!^)\.[^.]*$/, '').replace(/^\.+/, '') || 'photo';
+    await render();
+  });
+});
+$('mode').addEventListener('change', () => job(render));
+$('pos').addEventListener('change', () => job(render));
+$('rotate').addEventListener('click', () => job(async () => {
+  const turned = await rotate(source);
+  source.close();
+  source = turned;
+  $('pos').value = 50;
+  await render();
+}));
+
+$('webview').hidden = !/Instagram|FBAN|FBAV|WhatsApp|LinkedInApp|; wv\)/.test(navigator.userAgent);
+</script>
+</body>
+</html>
