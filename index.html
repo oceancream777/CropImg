@@ -24,6 +24,7 @@
   #tools label { display:block; }
   select, button, input[type=range] { font:inherit; width:100%; box-sizing:border-box; }
   select, button { padding:.5rem; }
+  #again { margin-top:.6rem; }
   #download { display:block; text-align:center; background:var(--blue); color:#fff; padding:.75rem;
               border-radius:6px; text-decoration:none; font-weight:600; }
 </style>
@@ -31,7 +32,7 @@
 <body>
 <main>
   <h1>Crop a photo to 4×6</h1>
-  <p>Portrait JPEG under 2 MB. Your photo stays on this device.</p>
+  <p>Portrait JPEG under 2 MB.</p>
   <label class="print">
     <input id="file" type="file" accept="image/*,.heic,.heif">
     <span class="frame" id="frame">
@@ -46,6 +47,7 @@
         <option value="auto">Auto (cuts at most 30%)</option>
         <option value="crop">Fill the frame (crop)</option>
         <option value="fit">Keep the whole photo</option>
+        <option value="ai" id="aiOption">Fill with AI (uploads your photo)</option>
       </select>
     </label>
     <label id="posRow"><span id="posLabel">Move crop</span>
@@ -55,6 +57,7 @@
   </fieldset>
   <p id="webview" hidden>This in-app browser may block downloads. If nothing saves, open this page in Chrome or Brave.</p>
   <a id="download" href="#" hidden>Download photo</a>
+  <button type="button" id="again" hidden>Upload another photo</button>
 </main>
 <script>
 const LIMIT = 2_000_000;   // bytes; safely under 2 MB
@@ -68,6 +71,27 @@ class Friendly extends Error {}
 let source = null;         // upright ImageBitmap of the current photo
 let fileName = 'photo';
 let busy = false;
+let fill = null;           // AI background for the current photo and crop position
+const AI_PER_DAY = 3;      // per browser; a courtesy limit, not a security control
+let used = { day: '', n: 0 };
+
+// Resets at 00:00 UTC (5:30 am IST), when Cloudflare's free allowance does
+function usedToday() {
+  const day = new Date().toISOString().slice(0, 10);
+  try { used = JSON.parse(localStorage.getItem('aiFills')) || used; } catch {}
+  if (used.day !== day) used = { day, n: 0 };
+  return used;
+}
+const aiLeft = () => Math.max(0, AI_PER_DAY - usedToday().n);
+function countFill(change) {
+  usedToday().n += change;
+  try { localStorage.setItem('aiFills', JSON.stringify(used)); } catch {}
+  showLeft();
+}
+function showLeft() {
+  $('aiOption').textContent = location.protocol === 'file:' ? 'Fill with AI (online site only)'
+    : `Fill with AI (uploads your photo) · ${aiLeft()} left`;
+}
 
 function context(canvas) {
   const ctx = canvas.getContext('2d');
@@ -179,7 +203,83 @@ function drawBackdrop(ctx, bmp, width, height) {
   }
 }
 
-async function cropAndCompress(bmp, p) {
+function clearFill() {
+  fill?.image.close();
+  fill = null;
+}
+
+// Sends a small copy (under 512 px) of the framed photo; returns null if it can't be done
+async function aiFill(bmp, p, key) {
+  if (fill?.key === key) return fill.image;   // don't pay twice for the same picture
+  clearFill();
+  if (!aiLeft()) return null;
+  const canvas = document.createElement('canvas');
+  try {
+    canvas.width = 320;
+    canvas.height = 480;
+    const ctx = context(canvas);
+    ctx.fillStyle = '#808080';
+    ctx.fillRect(0, 0, 320, 480);
+    const s = 320 / p.frameW, dw = p.w * s, dh = p.h * s;
+    ctx.drawImage(bmp, p.x, p.y, p.w, p.h, (320 - dw) / 2, (480 - dh) / 2, dw, dh);
+    const small = await new Promise(done => canvas.toBlob(done, 'image/jpeg', 0.9));
+    countFill(1);   // counted when sent, so a slow or lost reply can't exceed the limit
+    let res;
+    try {
+      res = await fetch('api/fill', { method: 'POST', body: small,
+        headers: { 'Content-Type': 'image/jpeg' }, signal: AbortSignal.timeout(60_000) });
+    } catch (err) {
+      if (err.name !== 'TimeoutError') countFill(-1);   // never reached the server
+      throw err;
+    }
+    if (!res.ok) {
+      if (res.status !== 502) countFill(-1);   // refused before the model ran
+      throw new Error('fill failed: ' + res.status);
+    }
+    const bytes = Uint8Array.from(atob((await res.json()).image), c => c.charCodeAt(0));
+    fill = { key, image: await createImageBitmap(new Blob([bytes])) };
+    return fill.image;
+  } catch (err) {
+    console.warn(err);
+    return null;
+  } finally {
+    release(canvas);
+  }
+}
+
+// The original pixels go on top of the AI background, with soft edges to hide the join
+function drawFeathered(ctx, bmp, p, dx, dy, dw, dh) {
+  const layer = document.createElement('canvas');
+  try {
+    layer.width = Math.max(1, Math.round(dw));
+    layer.height = Math.max(1, Math.round(dh));
+    const c = context(layer);
+    c.imageSmoothingQuality = 'high';
+    c.drawImage(bmp, p.x, p.y, p.w, p.h, 0, 0, layer.width, layer.height);
+    c.globalCompositeOperation = 'destination-out';
+    const W = layer.width, H = layer.height, f = Math.round(Math.min(W, H) * 0.04);
+    const fade = (x0, y0, x1, y1, x, y, w, h) => {
+      const g = c.createLinearGradient(x0, y0, x1, y1);
+      g.addColorStop(0, '#000');
+      g.addColorStop(1, 'transparent');
+      c.fillStyle = g;
+      c.fillRect(x, y, w, h);
+    };
+    if (dy > 1) {   // empty space above and below
+      fade(0, 0, 0, f, 0, 0, W, f);
+      fade(0, H, 0, H - f, 0, H - f, W, f);
+    }
+    if (dx > 1) {   // empty space left and right
+      fade(0, 0, f, 0, 0, 0, f, H);
+      fade(W, 0, W - f, 0, W - f, 0, f, H);
+    }
+    ctx.drawImage(layer, dx, dy, dw, dh);
+  } finally {
+    release(layer);
+  }
+}
+
+async function cropAndCompress(bmp, p, ai) {
   let k = Math.min(Math.floor(p.frameW / 2), MAX_K);
   if (k < 1) throw new Friendly('This image is too small to crop. Choose a larger photo.');
   const canvas = document.createElement('canvas');
@@ -191,11 +291,15 @@ async function cropAndCompress(bmp, p) {
       ctx.fillStyle = '#fff';   // JPEG has no transparency
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.imageSmoothingQuality = 'high';
-      if (p.expand) drawBackdrop(ctx, bmp, canvas.width, canvas.height);
+      if (ai) ctx.drawImage(ai, 0, 0, canvas.width, canvas.height);
+      else if (p.expand) drawBackdrop(ctx, bmp, canvas.width, canvas.height);
       const s = canvas.width / p.frameW, dw = p.w * s, dh = p.h * s;
       const dx = (canvas.width - dw) / 2, dy = (canvas.height - dh) / 2;
-      if (p.expand) { ctx.fillStyle = '#fff'; ctx.fillRect(dx, dy, dw, dh); }
-      ctx.drawImage(bmp, p.x, p.y, p.w, p.h, dx, dy, dw, dh);
+      if (ai) drawFeathered(ctx, bmp, p, dx, dy, dw, dh);
+      else {
+        if (p.expand) { ctx.fillStyle = '#fff'; ctx.fillRect(dx, dy, dw, dh); }
+        ctx.drawImage(bmp, p.x, p.y, p.w, p.h, dx, dy, dw, dh);
+      }
       for (const q of [0.92, 0.85, 0.78, 0.7]) {   // shrink rather than go below 0.7
         const blob = await new Promise(done => canvas.toBlob(done, 'image/jpeg', q));
         if (blob && blob.size <= LIMIT) return { blob, width: canvas.width, height: canvas.height };
@@ -217,8 +321,10 @@ function show(url) {
 }
 
 async function render() {
-  const p = plan(source.width, source.height, $('mode').value, $('pos').value / 100);
-  const out = await cropAndCompress(source, p);
+  const wantsAi = $('mode').value === 'ai';
+  const p = plan(source.width, source.height, wantsAi ? 'auto' : $('mode').value, $('pos').value / 100);
+  const ai = wantsAi && p.expand ? await aiFill(source, p, $('pos').value) : null;
+  const out = await cropAndCompress(source, p, ai);
   show(URL.createObjectURL(out.blob));
   $('download').download = fileName + '-4x6.jpg';
   const spare = p.wide ? source.width - p.w : source.height - p.h;
@@ -226,7 +332,11 @@ async function render() {
   $('posLabel').textContent = p.wide ? 'Move crop left or right' : 'Move crop up or down';
   const cut = Math.round(100 * (1 - (p.w * p.h) / (source.width * source.height)));
   $('status').textContent = `${out.width} × ${out.height}, ${Math.ceil(out.blob.size / 1000)} KB, ` +
-    `${cut}% cut${p.expand ? ', blurred fill added' : ''}`;
+    `${cut}% cut` + (!p.expand ? (wantsAi ? ', no empty space to fill' : '')
+      : ai ? ', AI fill added'
+      : wantsAi && !aiLeft() ? `, daily limit of ${AI_PER_DAY} AI fills reached, used blur`
+      : wantsAi ? ', AI fill unavailable, used blur'
+      : ', blurred fill added');
 }
 
 // One heavy job at a time: controls stay locked until it finishes
@@ -247,6 +357,7 @@ async function job(work) {
     busy = false;
     $('file').disabled = $('tools').disabled = false;
     $('tools').hidden = !source;
+    $('again').hidden = !source && $('status').textContent === '';
     focused?.focus();   // disabling a control drops keyboard focus
   }
 }
@@ -258,6 +369,7 @@ $('file').addEventListener('change', e => {
   job(async () => {
     source?.close();
     source = null;
+    clearFill();
     $('tools').hidden = true;
     $('mode').value = 'auto';
     $('pos').value = 50;
@@ -272,9 +384,18 @@ $('rotate').addEventListener('click', () => job(async () => {
   const turned = await rotate(source);
   source.close();
   source = turned;
+  clearFill();
   $('pos').value = 50;
   await render();
 }));
+
+$('again').addEventListener('click', () => $('file').click());
+
+if (location.protocol === 'file:') {   // AI fill needs the hosted site
+  $('aiOption').disabled = true;
+}
+showLeft();
+$('mode').addEventListener('focus', showLeft);   // catches a new day or another tab
 
 $('webview').hidden = !/Instagram|FBAN|FBAV|WhatsApp|LinkedInApp|; wv\)/.test(navigator.userAgent);
 </script>
